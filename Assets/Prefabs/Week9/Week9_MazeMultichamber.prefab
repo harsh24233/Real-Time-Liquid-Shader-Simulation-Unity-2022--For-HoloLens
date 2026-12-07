@@ -58,11 +58,6 @@ MeshRenderer:
   m_ReflectionProbeUsage: 1
   m_RayTracingMode: 2
   m_RayTraceProcedural: 0
-  m_RayTracingAccelStructBuildFlagsOverride: 0
-  m_RayTracingAccelStructBuildFlags: 1
-  m_SmallMeshCulling: 1
-  m_ForceMeshLod: -1
-  m_MeshLodSelectionBias: 0
   m_RenderingLayerMask: 1
   m_RendererPriority: 0
   m_Materials:
@@ -84,11 +79,9 @@ MeshRenderer:
   m_AutoUVMaxDistance: 0.5
   m_AutoUVMaxAngle: 89
   m_LightmapParameters: {fileID: 0}
-  m_GlobalIlluminationMeshLod: 0
   m_SortingLayerID: 0
   m_SortingLayer: 0
   m_SortingOrder: 0
-  m_MaskInteraction: 0
   m_AdditionalVertexStreams: {fileID: 0}
 --- !u!1 &3437806404982624901
 GameObject:
@@ -198,17 +191,17 @@ MonoBehaviour:
   enableAutoFillDrainCycle: 0
   autoCycleSpeed: 0.1
   autoFillRange: {x: 0.15, y: 0.85}
-  localYMin: -0.24999999
-  localYMax: 0.26999998
+  localYMin: -0.2
+  localYMax: 0.2
   geometricTortuosity: 3.1
   fluidRenderer: {fileID: 6694618114763390109}
   useSharedMaterialInEditor: 1
-  translationSensitivity: 1.2
-  rotationSensitivity: 0.7
-  maxWobbleDisplacement: 0.45
+  translationSensitivity: 0.2
+  rotationSensitivity: 0.12
+  maxWobbleDisplacement: 0.05
   enableViscousCreepSlump: 1
-  gelYieldDelay: 0.55
-  gelSlumpDuration: 2.4
+  gelYieldDelay: 0.85
+  gelSlumpDuration: 4.8
 --- !u!1 &6626673085465380162
 GameObject:
   m_ObjectHideFlags: 0
@@ -299,11 +292,6 @@ MeshRenderer:
   m_ReflectionProbeUsage: 1
   m_RayTracingMode: 2
   m_RayTraceProcedural: 0
-  m_RayTracingAccelStructBuildFlagsOverride: 0
-  m_RayTracingAccelStructBuildFlags: 1
-  m_SmallMeshCulling: 1
-  m_ForceMeshLod: -1
-  m_MeshLodSelectionBias: 0
   m_RenderingLayerMask: 1
   m_RendererPriority: 0
   m_Materials:
@@ -325,9 +313,7 @@ MeshRenderer:
   m_AutoUVMaxDistance: 0.5
   m_AutoUVMaxAngle: 89
   m_LightmapParameters: {fileID: 0}
-  m_GlobalIlluminationMeshLod: 0
   m_SortingLayerID: 0
   m_SortingLayer: 0
   m_SortingOrder: 0
-  m_MaskInteraction: 0
   m_AdditionalVertexStreams: {fileID: 0}

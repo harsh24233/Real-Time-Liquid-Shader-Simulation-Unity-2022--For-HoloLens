@@ -34,15 +34,24 @@ public static class MeshPlaneSlicer
 
     /// <summary>
     /// Slices a 3D mesh with a cut plane defined by planePoint and planeNormal (in mesh local space).
-    /// Returns a new Mesh representing the cross-sectional cap polygon(s) conforming to the mesh internal geometry.
+    /// Reuses targetMesh in place when provided to avoid per-frame native Mesh allocations.
+    /// Returns the populated Mesh, or null if the plane does not intersect the mesh cleanly.
     /// </summary>
-    public static Mesh GenerateCapMesh(Mesh srcMesh, Vector3 planePoint, Vector3 planeNormal)
+    public static Mesh GenerateCapMesh(Mesh srcMesh, Vector3 planePoint, Vector3 planeNormal, Mesh targetMesh = null)
     {
-        if (srcMesh == null || !srcMesh.isReadable) return null;
+        if (srcMesh == null || !srcMesh.isReadable)
+        {
+            if (targetMesh != null) targetMesh.Clear(false);
+            return null;
+        }
 
         Vector3[] verts = srcMesh.vertices;
         int[] tris = srcMesh.triangles;
-        if (verts == null || tris == null || tris.Length == 0) return null;
+        if (verts == null || tris == null || tris.Length == 0)
+        {
+            if (targetMesh != null) targetMesh.Clear(false);
+            return null;
+        }
 
         Vector3 N = planeNormal.normalized;
         float d0 = Vector3.Dot(N, planePoint);
@@ -104,11 +113,19 @@ public static class MeshPlaneSlicer
             }
         }
 
-        if (segments.Count < 3) return null;
+        if (segments.Count < 3)
+        {
+            if (targetMesh != null) targetMesh.Clear(false);
+            return null;
+        }
 
         // 3. Chain segments into closed 3D loops
         List<List<Vector3>> loops3D = ChainSegments(segments);
-        if (loops3D.Count == 0) return null;
+        if (loops3D.Count == 0)
+        {
+            if (targetMesh != null) targetMesh.Clear(false);
+            return null;
+        }
 
         // 4. Construct 2D coordinate basis on the cut plane
         Vector3 Tx = Vector3.Cross(N, Vector3.up);
@@ -146,7 +163,11 @@ public static class MeshPlaneSlicer
             polygons.Add(poly);
         }
 
-        if (polygons.Count == 0) return null;
+        if (polygons.Count == 0)
+        {
+            if (targetMesh != null) targetMesh.Clear(false);
+            return null;
+        }
 
         // 6. Classify Outer Polygons vs Holes (Hole containment test)
         List<Polygon2D> outerPolygons = new List<Polygon2D>();
@@ -247,10 +268,19 @@ public static class MeshPlaneSlicer
             }
         }
 
-        if (outTriangles.Count == 0) return null;
+        if (outTriangles.Count == 0)
+        {
+            if (targetMesh != null) targetMesh.Clear(false);
+            return null;
+        }
 
-        Mesh capMesh = new Mesh();
+        Mesh capMesh = targetMesh != null ? targetMesh : new Mesh();
+        if (targetMesh != null)
+        {
+            capMesh.Clear(false);
+        }
         capMesh.name = "DynamicSurfaceMeniscusCap";
+        capMesh.MarkDynamic();
         capMesh.SetVertices(outVertices);
         capMesh.SetNormals(outNormals);
         capMesh.SetUVs(0, outUVs);

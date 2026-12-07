@@ -77,6 +77,8 @@ public class UniversalAdaptiveFluidController : MonoBehaviour
 
     [Header("4. Dynamic Fracture & Outflow Settings")]
     public bool isCracked = false;
+    public bool enableImpactCracking = true;
+    public float impactCrackVelocityThreshold = 1.6f;
     [Range(1f, 40f)]
     public float breachDiameterMm = 12.0f;
     [Range(0.2f, 5.0f)]
@@ -84,8 +86,10 @@ public class UniversalAdaptiveFluidController : MonoBehaviour
 
     // Public Telemetry & Aliases for HUD & Action Bar
     public void TriggerCrack() => TriggerPuncture();
+    public Renderer ContainerRenderer => containerRenderer;
+    public Renderer FluidRenderer => fluidRenderer;
     public float CurrentFillMagnitudeEnvelope => (fillAmount >= 0.999f || fillAmount <= 0.001f) ? 0f : 4f * fillAmount * (1f - fillAmount);
-    public bool IsOutflowing => isCracked && hydrostaticHeadMeters > 0.0001f;
+    public bool IsOutflowing => isCracked && isCrackSubmerged && outwardJetExitVelocity > 0.05f;
     public float CurrentHydrostaticHead => hydrostaticHeadMeters;
     public float CurrentExitVelocity => outwardJetExitVelocity;
     public float CurrentDischargeRateMlPerSec => outwardFlowRateMilliLitersPerSec;
@@ -117,6 +121,11 @@ public class UniversalAdaptiveFluidController : MonoBehaviour
     private MeshFilter surfaceCapMF = null;
     private MeshRenderer surfaceCapMR = null;
     private Material surfaceCapMaterial = null;
+    private Mesh surfaceCapMesh = null;
+    private Mesh lastCapSourceMesh = null;
+    private Vector3 lastCapLocalPoint = new Vector3(float.NaN, float.NaN, float.NaN);
+    private Vector3 lastCapLocalNormal = new Vector3(float.NaN, float.NaN, float.NaN);
+    private bool lastCapValid = false;
 
     // Outflow & Breach State
     private Vector3 breachLocalPos = Vector3.zero;
@@ -160,6 +169,7 @@ public class UniversalAdaptiveFluidController : MonoBehaviour
 
     private float initialFillAmount = 1.0f;
     private float autoCycleDir = 1f;
+    private bool isCrackSubmerged = false;
     private float hydrostaticHeadMeters = 0f;
     private float outwardJetExitVelocity = 0f;
     private float outwardFlowRateMilliLitersPerSec = 0f;
@@ -211,6 +221,14 @@ public class UniversalAdaptiveFluidController : MonoBehaviour
 #if UNITY_EDITOR
         EditorApplication.update -= OnEditorUpdate;
 #endif
+        if (surfaceCapMesh != null)
+        {
+            if (Application.isPlaying) Destroy(surfaceCapMesh);
+            else DestroyImmediate(surfaceCapMesh);
+            surfaceCapMesh = null;
+        }
+        lastCapSourceMesh = null;
+        lastCapValid = false;
         if (surfaceCapMaterial != null)
         {
             if (Application.isPlaying) Destroy(surfaceCapMaterial);
@@ -338,28 +356,40 @@ public class UniversalAdaptiveFluidController : MonoBehaviour
         hypsometricVolumeTable = new float[HypsometricSlices];
         float[] areas = new float[HypsometricSlices];
 
-        // Sample horizontal cross-sectional areas
-        for (int i = 0; i < HypsometricSlices; i++)
+        // Sample horizontal cross-sectional areas using a single reusable scratch Mesh
+        Mesh sliceScratch = new Mesh
         {
-            float t = (float)i / (HypsometricSlices - 1);
-            float y = Mathf.Lerp(localYMin, localYMax, t);
-            Mesh cap = MeshPlaneSlicer.GenerateCapMesh(targetMesh, new Vector3(0f, y, 0f), Vector3.up);
-            if (cap != null && cap.triangles != null)
+            name = "HypsometricSliceScratch",
+            hideFlags = HideFlags.HideAndDontSave
+        };
+        try
+        {
+            for (int i = 0; i < HypsometricSlices; i++)
             {
-                Vector3[] v = cap.vertices;
-                int[] tri = cap.triangles;
-                float area = 0f;
-                for (int k = 0; k < tri.Length; k += 3)
+                float t = (float)i / (HypsometricSlices - 1);
+                float y = Mathf.Lerp(localYMin, localYMax, t);
+                Mesh cap = MeshPlaneSlicer.GenerateCapMesh(targetMesh, new Vector3(0f, y, 0f), Vector3.up, sliceScratch);
+                if (cap != null && cap.triangles != null)
                 {
-                    Vector3 cross = Vector3.Cross(v[tri[k + 1]] - v[tri[k]], v[tri[k + 2]] - v[tri[k]]);
-                    area += cross.magnitude * 0.5f;
+                    Vector3[] v = cap.vertices;
+                    int[] tri = cap.triangles;
+                    float area = 0f;
+                    for (int k = 0; k < tri.Length; k += 3)
+                    {
+                        Vector3 cross = Vector3.Cross(v[tri[k + 1]] - v[tri[k]], v[tri[k + 2]] - v[tri[k]]);
+                        area += cross.magnitude * 0.5f;
+                    }
+                    areas[i] = area;
                 }
-                areas[i] = area;
+                else
+                {
+                    areas[i] = i == 0 ? 0.001f : areas[i - 1];
+                }
             }
-            else
-            {
-                areas[i] = i == 0 ? 0.001f : areas[i - 1];
-            }
+        }
+        finally
+        {
+            DestroyImmediate(sliceScratch);
         }
 
         // Integrate trapezoidal volume
@@ -545,7 +575,7 @@ public class UniversalAdaptiveFluidController : MonoBehaviour
             ySurfaceWorld = worldYMax + 0.05f;
             floatCutY = ySurfaceWorld - rendererPosY;
             SendShaderProperties(0f, 0f, floatCutY);
-            if (surfaceMeniscusCapObj != null) surfaceMeniscusCapObj.SetActive(false);
+            HideSurfaceMeniscusCap();
             return;
         }
         else if (fillAmount <= 0.001f)
@@ -553,7 +583,7 @@ public class UniversalAdaptiveFluidController : MonoBehaviour
             ySurfaceWorld = worldYMin - 0.05f;
             floatCutY = ySurfaceWorld - rendererPosY;
             SendShaderProperties(0f, 0f, floatCutY);
-            if (surfaceMeniscusCapObj != null) surfaceMeniscusCapObj.SetActive(false);
+            HideSurfaceMeniscusCap();
             return;
         }
         else
@@ -565,7 +595,8 @@ public class UniversalAdaptiveFluidController : MonoBehaviour
 
         float totalWobbleX = wobbleX;
         float totalWobbleZ = wobbleZ;
-        if (fluidType == FluidType.HeavyMazeGel)
+        bool isMaze = (fluidType == FluidType.HeavyMazeGel) || gameObject.name.IndexOf("Maze", System.StringComparison.OrdinalIgnoreCase) >= 0;
+        if (fluidType == FluidType.HeavyMazeGel && !isMaze)
         {
             totalWobbleX += gelClingX;
             totalWobbleZ += gelClingZ;
@@ -574,6 +605,13 @@ public class UniversalAdaptiveFluidController : MonoBehaviour
 
         // Generate or update Dynamic Surface Meniscus Cap
         UpdateSurfaceMeniscusCap(ySurfaceWorld, totalWobbleX, totalWobbleZ);
+    }
+
+    private void HideSurfaceMeniscusCap()
+    {
+        if (surfaceCapMR != null) surfaceCapMR.enabled = false;
+        if (surfaceMeniscusCapObj != null && surfaceMeniscusCapObj.activeSelf)
+            surfaceMeniscusCapObj.SetActive(false);
     }
 
     private void SendShaderProperties(float wx, float wz, float fillCutY)
@@ -619,6 +657,13 @@ public class UniversalAdaptiveFluidController : MonoBehaviour
     /// </summary>
     private void UpdateSurfaceMeniscusCap(float ySurfaceWorld, float wx, float wz)
     {
+        bool isMaze = (fluidType == FluidType.HeavyMazeGel) || gameObject.name.IndexOf("Maze", System.StringComparison.OrdinalIgnoreCase) >= 0;
+        if (isMaze)
+        {
+            HideSurfaceMeniscusCap();
+            return;
+        }
+
         if (fluidRenderer == null) return;
         MeshFilter fmf = fluidRenderer.GetComponent<MeshFilter>();
         if (fmf == null || fmf.sharedMesh == null) return;
@@ -650,6 +695,18 @@ public class UniversalAdaptiveFluidController : MonoBehaviour
         {
             surfaceCapMR = surfaceMeniscusCapObj.GetComponent<MeshRenderer>();
             if (surfaceCapMR == null) surfaceCapMR = surfaceMeniscusCapObj.AddComponent<MeshRenderer>();
+        }
+
+        if (surfaceCapMesh == null)
+        {
+            surfaceCapMesh = new Mesh();
+            surfaceCapMesh.name = "DynamicSurfaceMeniscusCap";
+            surfaceCapMesh.hideFlags = HideFlags.DontSave;
+            surfaceCapMesh.MarkDynamic();
+        }
+        if (surfaceCapMF != null && surfaceCapMF.sharedMesh != surfaceCapMesh)
+        {
+            surfaceCapMF.sharedMesh = surfaceCapMesh;
         }
 
         if (surfaceCapMR != null)
@@ -724,26 +781,44 @@ public class UniversalAdaptiveFluidController : MonoBehaviour
             }
         }
 
-        Vector3 worldPlaneNormal = (Vector3.up + new Vector3(-wx, 0f, wz)).normalized;
+        Vector3 worldPlaneNormal = (Vector3.up + new Vector3(wx, 0f, -wz)).normalized;
         Vector3 worldPlanePoint = new Vector3(fluidRenderer.transform.position.x, ySurfaceWorld, fluidRenderer.transform.position.z);
 
         Vector3 localPlaneNormal = fluidRenderer.transform.InverseTransformDirection(worldPlaneNormal).normalized;
         Vector3 localPlanePoint = fluidRenderer.transform.InverseTransformPoint(worldPlanePoint);
 
-        Mesh capMesh = MeshPlaneSlicer.GenerateCapMesh(fmf.sharedMesh, localPlanePoint, localPlaneNormal);
-        if (capMesh != null && capMesh.vertexCount > 2)
+        if (lastCapSourceMesh == fmf.sharedMesh &&
+            (localPlanePoint - lastCapLocalPoint).sqrMagnitude < 1e-10f &&
+            (localPlaneNormal - lastCapLocalNormal).sqrMagnitude < 1e-10f)
         {
-            surfaceCapMF.sharedMesh = capMesh;
-            surfaceCapMR.enabled = true;
+            if (lastCapValid)
+            {
+                if (surfaceCapMR != null) surfaceCapMR.enabled = true;
+                if (surfaceMeniscusCapObj != null && !surfaceMeniscusCapObj.activeSelf)
+                    surfaceMeniscusCapObj.SetActive(true);
+            }
+            else
+            {
+                HideSurfaceMeniscusCap();
+            }
+            return;
+        }
+
+        Mesh capMesh = MeshPlaneSlicer.GenerateCapMesh(fmf.sharedMesh, localPlanePoint, localPlaneNormal, surfaceCapMesh);
+        lastCapSourceMesh = fmf.sharedMesh;
+        lastCapLocalPoint = localPlanePoint;
+        lastCapLocalNormal = localPlaneNormal;
+        lastCapValid = (capMesh != null && capMesh.vertexCount > 2);
+
+        if (lastCapValid)
+        {
+            if (surfaceCapMR != null) surfaceCapMR.enabled = true;
             if (surfaceMeniscusCapObj != null && !surfaceMeniscusCapObj.activeSelf)
                 surfaceMeniscusCapObj.SetActive(true);
         }
         else
         {
-            if (surfaceCapMR != null) surfaceCapMR.enabled = false;
-            if (surfaceCapMF != null) surfaceCapMF.sharedMesh = null;
-            if (surfaceMeniscusCapObj != null && surfaceMeniscusCapObj.activeSelf)
-                surfaceMeniscusCapObj.SetActive(false);
+            HideSurfaceMeniscusCap();
         }
     }
 
@@ -955,12 +1030,33 @@ public class UniversalAdaptiveFluidController : MonoBehaviour
         wobbleVelocityZ += impulse * 2.8f * envelope;
     }
 
+    public void GetActiveFluidSurfacePlaneWorld(out Vector3 surfacePointWorld, out Vector3 surfaceNormWorld)
+    {
+        GetWorldVerticalBounds(out float worldYMin, out float worldYMax);
+        float adaptedFill = ComputeAdaptedFillFraction(fillAmount);
+        float ySurfaceWorld = Mathf.Lerp(worldYMin, worldYMax, adaptedFill);
+
+        Transform refT = fluidRenderer != null ? fluidRenderer.transform : transform;
+        surfacePointWorld = new Vector3(refT.position.x, ySurfaceWorld, refT.position.z);
+
+        float totalWobbleX = wobbleX;
+        float totalWobbleZ = wobbleZ;
+        bool isMaze = (fluidType == FluidType.HeavyMazeGel) || gameObject.name.IndexOf("Maze", System.StringComparison.OrdinalIgnoreCase) >= 0;
+        if (fluidType == FluidType.HeavyMazeGel && !isMaze)
+        {
+            totalWobbleX += gelClingX;
+            totalWobbleZ += gelClingZ;
+        }
+        surfaceNormWorld = (Vector3.up + new Vector3(totalWobbleX, 0f, -totalWobbleZ)).normalized;
+    }
+
     [ContextMenu("Puncture & Crack Vessel")]
     public void TriggerPuncture()
     {
         CalibrateBreachPoint();
-        Vector3 hitPoint = transform.TransformPoint(breachLocalPos);
-        Vector3 hitNorm = transform.TransformDirection(breachLocalNormal).normalized;
+        Transform glassT = (containerRenderer != null) ? containerRenderer.transform : transform;
+        Vector3 hitPoint = glassT.TransformPoint(breachLocalPos);
+        Vector3 hitNorm = glassT.TransformDirection(breachLocalNormal).normalized;
         TriggerPuncture(hitPoint, hitNorm);
     }
 
@@ -969,69 +1065,180 @@ public class UniversalAdaptiveFluidController : MonoBehaviour
         if (containerRenderer == null) ResolveAndSetupMeshes();
         if (containerRenderer == null) return;
         MeshFilter mf = containerRenderer.GetComponent<MeshFilter>();
-        if (mf == null || mf.sharedMesh == null || !mf.sharedMesh.isReadable) return;
+        Mesh srcMesh = originalContainerMesh != null ? originalContainerMesh : (mf != null ? mf.sharedMesh : null);
+        if (srcMesh == null || !srcMesh.isReadable) return;
 
-        Vector3[] verts = mf.sharedMesh.vertices;
-        Vector3[] norms = mf.sharedMesh.normals;
-        Bounds b = mf.sharedMesh.bounds;
-        // Elevated target height: 38% up the container wall (safely above base flange / floor)
-        float targetY = b.min.y + b.size.y * 0.38f;
-        float yMinFilter = b.min.y + b.size.y * 0.25f;
-        float yMaxFilter = b.min.y + b.size.y * 0.55f;
+        Vector3[] verts = srcMesh.vertices;
+        Vector3[] norms = srcMesh.normals;
+        int[] tris = srcMesh.triangles;
+        if (verts == null || verts.Length == 0 || tris == null || tris.Length < 3) return;
 
-        float bestScore = float.MinValue;
-        Vector3 bestP = breachLocalPos;
-        Vector3 bestN = breachLocalNormal;
-        bool foundCandidate = false;
+        Bounds b = srcMesh.bounds;
+        Transform glassT = containerRenderer.transform;
+        GetWorldVerticalBounds(out float worldYMin, out float worldYMax);
+        GetActiveFluidSurfacePlaneWorld(out Vector3 surfacePointWorld, out Vector3 surfaceNormWorld);
 
-        for (int i = 0; i < verts.Length; i++)
+        bool hasLiquid = fillAmount > 0.005f;
+        Camera cam = Camera.main;
+        float idealSubmergence = Mathf.Max(0.03f, b.size.y * 0.25f);
+        float targetFallbackLocalY = b.min.y + b.size.y * 0.38f;
+
+        float bestSubScore = float.MinValue;
+        Vector3 bestSubPos = breachLocalPos;
+        Vector3 bestSubNorm = breachLocalNormal;
+        bool foundSubmerged = false;
+
+        float bestFallScore = float.MinValue;
+        Vector3 bestFallPos = breachLocalPos;
+        Vector3 bestFallNorm = breachLocalNormal;
+        bool foundFallback = false;
+
+        for (int i = 0; i < tris.Length; i += 3)
         {
-            Vector3 v = verts[i];
-            // Strictly reject vertices on the base flange, floor, or upper reaches
-            if (v.y < yMinFilter || v.y > yMaxFilter) continue;
+            int i0 = tris[i];
+            int i1 = tris[i + 1];
+            int i2 = tris[i + 2];
 
-            float dy = Mathf.Abs(v.y - targetY);
-            Vector3 n = (norms != null && norms.Length > i) ? norms[i] : Vector3.right;
-            // Favor vertices on outer wall facing forward-right (+X, -Z towards camera)
-            float score = (v.x * 2.2f) - (v.z * 1.6f) - (dy * 16.0f) + (n.x * 1.8f) - (n.z * 1.2f);
-            if (score > bestScore)
+            Vector3 vA = verts[i0];
+            Vector3 vB = verts[i1];
+            Vector3 vC = verts[i2];
+            Vector3 cLocal = (vA + vB + vC) / 3f;
+
+            Vector3 nLocal = Vector3.Cross(vB - vA, vC - vA);
+            if (nLocal.sqrMagnitude < 1e-12f) continue;
+            nLocal.Normalize();
+
+            if (norms != null && norms.Length > i0 && norms.Length > i1 && norms.Length > i2)
             {
-                bestScore = score;
-                bestP = v;
-                bestN = n;
-                foundCandidate = true;
+                Vector3 avgVN = norms[i0] + norms[i1] + norms[i2];
+                if (avgVN.sqrMagnitude > 1e-6f && Vector3.Dot(nLocal, avgVN) < 0f)
+                {
+                    nLocal = -nLocal;
+                }
+            }
+
+            if (nLocal.y < -0.65f && cLocal.y < b.min.y + b.size.y * 0.08f) continue;
+
+            Vector3 cWorld = glassT.TransformPoint(cLocal);
+            Vector3 nWorld = glassT.TransformDirection(nLocal).normalized;
+
+            Vector3 viewDir = (cam != null)
+                ? (cam.transform.position - cWorld).normalized
+                : new Vector3(0.45f, 0.2f, -1f).normalized;
+            float camFacing = Vector3.Dot(nWorld, viewDir);
+            float frontRightBias = (nWorld.x * 0.8f - nWorld.z * 1.1f) + camFacing * 2.2f;
+            float floorClearance = cWorld.y - worldYMin;
+            float floorPenalty = (floorClearance < 0.03f) ? -3.0f : 0f;
+
+            if (hasLiquid)
+            {
+                float depthBelow = Vector3.Dot(surfacePointWorld - cWorld, surfaceNormWorld);
+                if (depthBelow > 0.004f)
+                {
+                    float depthError = Mathf.Abs(depthBelow - idealSubmergence);
+                    float shallowPenalty = (depthBelow < 0.020f) ? -1.5f : 0f;
+                    float capPenalty = (Mathf.Abs(nWorld.y) > 0.85f) ? -1.2f : 0f;
+                    float score = frontRightBias - depthError * 6.0f + floorPenalty + shallowPenalty + capPenalty;
+                    if (score > bestSubScore)
+                    {
+                        bestSubScore = score;
+                        bestSubPos = cLocal;
+                        bestSubNorm = nLocal;
+                        foundSubmerged = true;
+                    }
+                }
+            }
+
+            float dyFallback = Mathf.Abs(cLocal.y - targetFallbackLocalY);
+            float fScore = frontRightBias - dyFallback * 12.0f + (Mathf.Abs(nLocal.y) > 0.85f ? -1.5f : 0f);
+            if (fScore > bestFallScore)
+            {
+                bestFallScore = fScore;
+                bestFallPos = cLocal;
+                bestFallNorm = nLocal;
+                foundFallback = true;
             }
         }
 
-        if (foundCandidate)
+        if (foundSubmerged)
         {
-            breachLocalPos = bestP;
-            breachLocalNormal = bestN.sqrMagnitude > 0.01f ? bestN.normalized : Vector3.right;
+            breachLocalPos = bestSubPos;
+            breachLocalNormal = bestSubNorm.sqrMagnitude > 0.01f ? bestSubNorm.normalized : Vector3.right;
         }
-        else
+        else if (foundFallback)
         {
-            // For coarse meshes where no vertices lie within the height band, pin Y to targetY
-            breachLocalPos.y = targetY;
+            breachLocalPos = bestFallPos;
+            breachLocalNormal = bestFallNorm.sqrMagnitude > 0.01f ? bestFallNorm.normalized : Vector3.right;
         }
+    }
+
+    public void TriggerCrackAtImpact(Vector3 worldHitPos, Vector3 worldHitNorm)
+    {
+        if (isCracked)
+        {
+            RepairCrack();
+        }
+
+        if (containerRenderer == null) ResolveAndSetupMeshes();
+        Transform glassT = (containerRenderer != null) ? containerRenderer.transform : transform;
+
+        Vector3 normWorld = worldHitNorm.sqrMagnitude > 0.0001f
+            ? worldHitNorm.normalized
+            : (worldHitPos - glassT.position).normalized;
+        if (normWorld.sqrMagnitude < 0.0001f) normWorld = Vector3.right;
+
+        isCracked = true;
+        breachLocalPos = glassT.InverseTransformPoint(worldHitPos);
+        Vector3 localNorm = glassT.InverseTransformDirection(normWorld);
+        breachLocalNormal = localNorm.sqrMagnitude > 0.0001f ? localNorm.normalized : Vector3.right;
+
+        PunctureContainerMesh(worldHitPos, normWorld);
+        SpawnGlassShards(worldHitPos, normWorld);
+        EnsureJetVisuals();
+        SimulateHydrostaticOutflow(Time.deltaTime);
+    }
+
+    public void TriggerCrackAtImpact(Vector3 worldHitPos)
+    {
+        if (containerRenderer == null) ResolveAndSetupMeshes();
+        Transform glassT = (containerRenderer != null) ? containerRenderer.transform : transform;
+        Vector3 norm = (worldHitPos - glassT.position);
+        norm = norm.sqrMagnitude > 0.0001f ? norm.normalized : Vector3.right;
+        TriggerCrackAtImpact(worldHitPos, norm);
+    }
+
+    private void OnCollisionEnter(Collision collision)
+    {
+        if (!Application.isPlaying || !enableImpactCracking || isCracked) return;
+        if (collision == null || collision.contactCount == 0) return;
+        if (collision.relativeVelocity.magnitude < impactCrackVelocityThreshold) return;
+        if (collision.gameObject != null && collision.gameObject.name.Contains("Shard")) return;
+
+        ContactPoint cp = collision.GetContact(0);
+        if (containerRenderer == null) ResolveAndSetupMeshes();
+        Transform glassT = (containerRenderer != null) ? containerRenderer.transform : transform;
+        Vector3 toHit = cp.point - glassT.position;
+        Vector3 outwardNorm = -cp.normal;
+        if (outwardNorm.sqrMagnitude < 0.0001f) outwardNorm = toHit;
+        if (Vector3.Dot(outwardNorm, toHit) < 0f) outwardNorm = -outwardNorm;
+
+        TriggerCrackAtImpact(cp.point, outwardNorm.normalized);
     }
 
     public void TriggerPuncture(Vector3 worldHitPos, Vector3 worldHitNorm)
     {
-        if (isCracked) return;
-        isCracked = true;
-
-        breachLocalPos = transform.InverseTransformPoint(worldHitPos);
-        breachLocalNormal = transform.InverseTransformDirection(worldHitNorm).normalized;
-
-        PunctureContainerMesh(worldHitPos, worldHitNorm);
-        SpawnGlassShards(worldHitPos, worldHitNorm);
-        EnsureJetVisuals();
+        TriggerCrackAtImpact(worldHitPos, worldHitNorm);
     }
 
     [ContextMenu("Repair & Reseal")]
     public void RepairCrack()
     {
         isCracked = false;
+        isCrackSubmerged = false;
+        orificeLipLocalPos = Vector3.zero;
+        hydrostaticHeadMeters = 0f;
+        outwardJetExitVelocity = 0f;
+        outwardFlowRateMilliLitersPerSec = 0f;
         CleanupAllFractureObjects();
         if (outwardJetLine != null) outwardJetLine.positionCount = 0;
         if (splashParticles != null) splashParticles.Stop();
@@ -1507,7 +1714,10 @@ public class UniversalAdaptiveFluidController : MonoBehaviour
     {
         if (!isCracked || fillAmount <= 0.0005f)
         {
+            isCrackSubmerged = false;
+            hydrostaticHeadMeters = 0f;
             outwardJetExitVelocity = 0f;
+            outwardFlowRateMilliLitersPerSec = 0f;
             if (outwardJetLine != null) outwardJetLine.positionCount = 0;
             if (splashParticles != null && splashParticles.isPlaying) splashParticles.Stop();
             return;
@@ -1518,9 +1728,7 @@ public class UniversalAdaptiveFluidController : MonoBehaviour
             orificeLipLocalPos = breachLocalPos;
         }
 
-        GetWorldVerticalBounds(out float worldYMin, out float worldYMax);
-        float adaptedFill = ComputeAdaptedFillFraction(fillAmount);
-        float ySurface = Mathf.Lerp(worldYMin, worldYMax, adaptedFill);
+        GetActiveFluidSurfacePlaneWorld(out Vector3 surfacePointWorld, out Vector3 surfaceNormWorld);
 
         Vector3 orificeWorld = (containerRenderer != null)
             ? containerRenderer.transform.TransformPoint(orificeLipLocalPos)
@@ -1530,18 +1738,21 @@ public class UniversalAdaptiveFluidController : MonoBehaviour
             ? containerRenderer.transform.TransformDirection(breachLocalNormal).normalized
             : transform.TransformDirection(breachLocalNormal).normalized;
 
-        float deltaH = ySurface - orificeWorld.y;
+        float deltaH = Vector3.Dot(surfacePointWorld - orificeWorld, surfaceNormWorld);
         hydrostaticHeadMeters = Mathf.Max(0f, deltaH);
 
         // Strict Hydrostatic Equilibrium: stop when fluid level reaches bottom edge of orifice!
         if (deltaH <= 0.0005f)
         {
+            isCrackSubmerged = false;
             outwardJetExitVelocity = 0f;
             outwardFlowRateMilliLitersPerSec = 0f;
             if (outwardJetLine != null) outwardJetLine.positionCount = 0;
             if (splashParticles != null && splashParticles.isPlaying) splashParticles.Stop();
             return;
         }
+
+        isCrackSubmerged = true;
 
         FluidPreset prof = GetActivePreset();
         float trickle = Mathf.Clamp01(deltaH / 0.025f);

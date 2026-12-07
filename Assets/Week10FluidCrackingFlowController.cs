@@ -106,6 +106,12 @@ public class Week10FluidCrackingFlowController : MonoBehaviour
     [Tooltip("Whether the enclosed container has cracked, breaching the system boundary.")]
     public bool isCracked = false;
 
+    [Tooltip("Allow physical impacts above impactCrackVelocityThreshold to crack the vessel at the contact point.")]
+    public bool enableImpactCracking = true;
+
+    [Tooltip("Minimum collision relative speed (m/s) required to fracture the vessel on impact.")]
+    public float impactCrackVelocityThreshold = 1.6f;
+
     [Tooltip("Local position of the structural crack on the container wall.")]
     [SerializeField] private Vector3 crackLocalPosition = new Vector3(0.18f, -0.10f, 0f);
 
@@ -183,6 +189,14 @@ public class Week10FluidCrackingFlowController : MonoBehaviour
     private MeshFilter surfaceCapMF = null;
     private MeshRenderer surfaceCapMR = null;
     private Material surfaceCapMaterial = null;
+    private Mesh surfaceCapMesh = null;
+    private Mesh lastCapSourceMesh = null;
+    private Vector3 lastCapLocalPoint = new Vector3(float.NaN, float.NaN, float.NaN);
+    private Vector3 lastCapLocalNormal = new Vector3(float.NaN, float.NaN, float.NaN);
+    private bool lastCapValid = false;
+
+    public Renderer GlassRenderer => glassRenderer;
+    public Renderer FluidRenderer => fluidRenderer;
 
     // Pre-calibrated Week 10 Physical Profiles
     public static readonly Week10FluidProfile ProfilePetrol =
@@ -260,6 +274,14 @@ public class Week10FluidCrackingFlowController : MonoBehaviour
     private void OnDestroy()
     {
         CleanupAllFractureObjects();
+        if (surfaceCapMesh != null)
+        {
+            if (Application.isPlaying) Destroy(surfaceCapMesh);
+            else DestroyImmediate(surfaceCapMesh);
+            surfaceCapMesh = null;
+        }
+        lastCapSourceMesh = null;
+        lastCapValid = false;
         if (surfaceCapMaterial != null)
         {
             if (Application.isPlaying) Destroy(surfaceCapMaterial);
@@ -470,79 +492,144 @@ public class Week10FluidCrackingFlowController : MonoBehaviour
     }
 
     /// <summary>
-    /// Dynamically evaluates the actual glass mesh vertices to position the breach aperture
-    /// strictly on the outer vessel wall facing the camera, calibrated to ~38% of container height
-    /// so the hole, fracture lines, and streaming jet are prominently visible above the floor/plinth.
+    /// Computes the live world-space fluid surface plane point and upward surface normal
+    /// (matching the shader cut plane with active wobble and slosh).
+    /// </summary>
+    public void GetActiveFluidSurfacePlaneWorld(out Vector3 surfacePointWorld, out Vector3 surfaceNormWorld)
+    {
+        GetWorldVerticalBounds(out float worldYMin, out float worldYMax);
+        float adaptedFill = ComputeAdaptedFillFraction(fillAmount);
+        float ySurfaceWorld = Mathf.Lerp(worldYMin, worldYMax, adaptedFill);
+
+        Transform refT = fluidRenderer != null ? fluidRenderer.transform : transform;
+        surfacePointWorld = new Vector3(refT.position.x, ySurfaceWorld, refT.position.z);
+
+        float totalWobbleX = wobbleX;
+        float totalWobbleZ = wobbleZ;
+        if (fluidType == Week10FluidType.HeavyMazeGel && structureType != Week10StructureType.MazeMultichamber)
+        {
+            totalWobbleX += gelClingX;
+            totalWobbleZ += gelClingZ;
+        }
+        surfaceNormWorld = (Vector3.up + new Vector3(totalWobbleX, 0f, -totalWobbleZ)).normalized;
+    }
+
+    /// <summary>
+    /// Dynamically evaluates actual glass mesh triangles against the live world-space tilted/sloshing fluid
+    /// surface plane to choose an exterior wall location currently submerged below the active surface
+    /// (adapting automatically to fill level, rotation, and tilt; falling back to an exterior wall spot if empty).
     /// </summary>
     public void CalibrateBreachPoint()
     {
         if (glassRenderer == null) CacheReferences();
         if (glassRenderer == null) return;
         MeshFilter mf = glassRenderer.GetComponent<MeshFilter>();
-        if (mf == null || mf.sharedMesh == null || !mf.sharedMesh.isReadable) return;
+        Mesh srcMesh = originalGlassMesh != null ? originalGlassMesh : (mf != null ? mf.sharedMesh : null);
+        if (srcMesh == null || !srcMesh.isReadable) return;
 
-        Bounds b = mf.sharedMesh.bounds;
-        // Elevated target height: 38% up the container wall (safely above base flange / floor)
-        float targetY = b.min.y + b.size.y * 0.38f;
+        Vector3[] verts = srcMesh.vertices;
+        Vector3[] norms = srcMesh.normals;
+        int[] tris = srcMesh.triangles;
+        if (verts == null || verts.Length == 0 || tris == null || tris.Length < 3) return;
 
-        // For planar / polygonal vessels, direct outer wall alignment ensures clean placement on the exterior face
-        if (structureType == Week10StructureType.MazeMultichamber)
+        Bounds b = srcMesh.bounds;
+        Transform glassT = glassRenderer.transform;
+        GetWorldVerticalBounds(out float worldYMin, out float worldYMax);
+        GetActiveFluidSurfacePlaneWorld(out Vector3 surfacePointWorld, out Vector3 surfaceNormWorld);
+
+        bool hasLiquid = fillAmount > 0.005f;
+        Camera cam = Camera.main;
+        float idealSubmergence = Mathf.Max(0.03f, b.size.y * 0.25f);
+        float targetFallbackLocalY = b.min.y + b.size.y * 0.38f;
+
+        float bestSubScore = float.MinValue;
+        Vector3 bestSubPos = crackLocalPosition;
+        Vector3 bestSubNorm = crackLocalNormal;
+        bool foundSubmerged = false;
+
+        float bestFallScore = float.MinValue;
+        Vector3 bestFallPos = crackLocalPosition;
+        Vector3 bestFallNorm = crackLocalNormal;
+        bool foundFallback = false;
+
+        for (int i = 0; i < tris.Length; i += 3)
         {
-            crackLocalPosition = new Vector3(0.22f, targetY, 0.0f);
-            crackLocalNormal = Vector3.right;
-            return;
-        }
-        if (structureType == Week10StructureType.PetrolContainer_Jerrycan)
-        {
-            crackLocalPosition = new Vector3(0.16f, targetY, 0.0f);
-            crackLocalNormal = Vector3.right;
-            return;
-        }
-        if (structureType == Week10StructureType.StarShapedBox)
-        {
-            crackLocalPosition = new Vector3(0.16f, targetY, 0.03f);
-            crackLocalNormal = new Vector3(0.9f, 0f, 0.4f).normalized;
-            return;
-        }
+            int i0 = tris[i];
+            int i1 = tris[i + 1];
+            int i2 = tris[i + 2];
 
-        Vector3[] verts = mf.sharedMesh.vertices;
-        Vector3[] norms = mf.sharedMesh.normals;
-        float yMinFilter = b.min.y + b.size.y * 0.25f;
-        float yMaxFilter = b.min.y + b.size.y * 0.55f;
+            Vector3 vA = verts[i0];
+            Vector3 vB = verts[i1];
+            Vector3 vC = verts[i2];
+            Vector3 cLocal = (vA + vB + vC) / 3f;
 
-        float bestScore = float.MinValue;
-        Vector3 bestP = crackLocalPosition;
-        Vector3 bestN = crackLocalNormal;
-        bool foundCandidate = false;
+            Vector3 nLocal = Vector3.Cross(vB - vA, vC - vA);
+            if (nLocal.sqrMagnitude < 1e-12f) continue;
+            nLocal.Normalize();
 
-        for (int i = 0; i < verts.Length; i++)
-        {
-            Vector3 v = verts[i];
-            // Strictly reject vertices on the base flange, pedestal lip, or floor (< 25% height)
-            if (v.y < yMinFilter || v.y > yMaxFilter) continue;
-
-            float dy = Mathf.Abs(v.y - targetY);
-            Vector3 n = (norms != null && norms.Length > i) ? norms[i] : Vector3.right;
-            // Favor vertices on outer wall facing forward-right (+X, -Z towards camera)
-            float score = (v.x * 2.2f) - (v.z * 1.6f) - (dy * 16.0f) + (n.x * 1.8f) - (n.z * 1.2f);
-            if (score > bestScore)
+            if (norms != null && norms.Length > i0 && norms.Length > i1 && norms.Length > i2)
             {
-                bestScore = score;
-                bestP = v;
-                bestN = n;
-                foundCandidate = true;
+                Vector3 avgVN = norms[i0] + norms[i1] + norms[i2];
+                if (avgVN.sqrMagnitude > 1e-6f && Vector3.Dot(nLocal, avgVN) < 0f)
+                {
+                    nLocal = -nLocal;
+                }
+            }
+
+            // Reject underside of bottom pedestal/base plate so breaches stay on visible outer walls
+            if (nLocal.y < -0.65f && cLocal.y < b.min.y + b.size.y * 0.08f) continue;
+
+            Vector3 cWorld = glassT.TransformPoint(cLocal);
+            Vector3 nWorld = glassT.TransformDirection(nLocal).normalized;
+
+            Vector3 viewDir = (cam != null)
+                ? (cam.transform.position - cWorld).normalized
+                : new Vector3(0.45f, 0.2f, -1f).normalized;
+            float camFacing = Vector3.Dot(nWorld, viewDir);
+            float frontRightBias = (nWorld.x * 0.8f - nWorld.z * 1.1f) + camFacing * 2.2f;
+            float floorClearance = cWorld.y - worldYMin;
+            float floorPenalty = (floorClearance < 0.03f) ? -3.0f : 0f;
+
+            if (hasLiquid)
+            {
+                float depthBelow = Vector3.Dot(surfacePointWorld - cWorld, surfaceNormWorld);
+                if (depthBelow > 0.004f)
+                {
+                    // Prefer clearly submerged wall ~idealSubmergence below surface, facing camera, clear of plinth
+                    float depthError = Mathf.Abs(depthBelow - idealSubmergence);
+                    float shallowPenalty = (depthBelow < 0.020f) ? -1.5f : 0f;
+                    float capPenalty = (Mathf.Abs(nWorld.y) > 0.85f) ? -1.2f : 0f;
+                    float score = frontRightBias - depthError * 6.0f + floorPenalty + shallowPenalty + capPenalty;
+                    if (score > bestSubScore)
+                    {
+                        bestSubScore = score;
+                        bestSubPos = cLocal;
+                        bestSubNorm = nLocal;
+                        foundSubmerged = true;
+                    }
+                }
+            }
+
+            float dyFallback = Mathf.Abs(cLocal.y - targetFallbackLocalY);
+            float fScore = frontRightBias - dyFallback * 12.0f + (Mathf.Abs(nLocal.y) > 0.85f ? -1.5f : 0f);
+            if (fScore > bestFallScore)
+            {
+                bestFallScore = fScore;
+                bestFallPos = cLocal;
+                bestFallNorm = nLocal;
+                foundFallback = true;
             }
         }
 
-        if (foundCandidate)
+        if (foundSubmerged)
         {
-            crackLocalPosition = bestP;
-            crackLocalNormal = bestN.sqrMagnitude > 0.01f ? bestN.normalized : Vector3.right;
+            crackLocalPosition = bestSubPos;
+            crackLocalNormal = bestSubNorm.sqrMagnitude > 0.01f ? bestSubNorm.normalized : Vector3.right;
         }
-        else
+        else if (foundFallback)
         {
-            // For coarse meshes where no vertices lie within the height band, pin Y to targetY
-            crackLocalPosition.y = targetY;
+            crackLocalPosition = bestFallPos;
+            crackLocalNormal = bestFallNorm.sqrMagnitude > 0.01f ? bestFallNorm.normalized : Vector3.right;
         }
     }
 
@@ -664,6 +751,63 @@ public class Week10FluidCrackingFlowController : MonoBehaviour
     }
 
     /// <summary>
+    /// Fractures and relocates the breach directly at an arbitrary world-space surface point and outward normal
+    /// (e.g., cursor impact click or physical collision contact). Automatically reseals any previous breach.
+    /// </summary>
+    public void TriggerCrackAtImpact(Vector3 worldHitPos, Vector3 worldHitNorm)
+    {
+        if (isCracked)
+        {
+            RepairCrack();
+        }
+
+        if (glassRenderer == null) CacheReferences();
+        Transform glassT = (glassRenderer != null) ? glassRenderer.transform : transform;
+
+        crackLocalPosition = glassT.InverseTransformPoint(worldHitPos);
+        Vector3 normWorld = worldHitNorm.sqrMagnitude > 0.0001f
+            ? worldHitNorm.normalized
+            : (worldHitPos - glassT.position).normalized;
+        if (normWorld.sqrMagnitude < 0.0001f) normWorld = Vector3.right;
+
+        Vector3 localNorm = glassT.InverseTransformDirection(normWorld);
+        crackLocalNormal = localNorm.sqrMagnitude > 0.0001f ? localNorm.normalized : Vector3.right;
+
+        isCracked = true;
+        EnsureJetVisuals();
+        FractureGlassEnclosure(worldHitPos, normWorld);
+        SpawnSharpGlassShards(worldHitPos, normWorld);
+        SimulateFractureOutflow(Time.deltaTime);
+    }
+
+    public void TriggerCrackAtImpact(Vector3 worldHitPos)
+    {
+        if (glassRenderer == null) CacheReferences();
+        Transform glassT = (glassRenderer != null) ? glassRenderer.transform : transform;
+        Vector3 norm = (worldHitPos - glassT.position);
+        norm = norm.sqrMagnitude > 0.0001f ? norm.normalized : Vector3.right;
+        TriggerCrackAtImpact(worldHitPos, norm);
+    }
+
+    private void OnCollisionEnter(Collision collision)
+    {
+        if (!Application.isPlaying || !enableImpactCracking || isCracked) return;
+        if (collision == null || collision.contactCount == 0) return;
+        if (collision.relativeVelocity.magnitude < impactCrackVelocityThreshold) return;
+        if (collision.gameObject != null && collision.gameObject.name.Contains("Shard")) return;
+
+        ContactPoint cp = collision.GetContact(0);
+        if (glassRenderer == null) CacheReferences();
+        Transform glassT = (glassRenderer != null) ? glassRenderer.transform : transform;
+        Vector3 toHit = cp.point - glassT.position;
+        Vector3 outwardNorm = -cp.normal;
+        if (outwardNorm.sqrMagnitude < 0.0001f) outwardNorm = toHit;
+        if (Vector3.Dot(outwardNorm, toHit) < 0f) outwardNorm = -outwardNorm;
+
+        TriggerCrackAtImpact(cp.point, outwardNorm.normalized);
+    }
+
+    /// <summary>
     /// Repairs and reseals the structural breach, restoring the glass container in one piece.
     /// </summary>
     [ContextMenu("Repair & Seal Enclosure")]
@@ -671,6 +815,7 @@ public class Week10FluidCrackingFlowController : MonoBehaviour
     {
         isCracked = false;
         isCrackSubmerged = false;
+        orificeLipLocalPos = Vector3.zero;
         hydrostaticHeadMeters = 0f;
         outwardJetExitVelocity = 0f;
         outwardFlowRateMilliLitersPerSec = 0f;
@@ -1544,10 +1689,8 @@ public class Week10FluidCrackingFlowController : MonoBehaviour
             return;
         }
 
-        // 1. Calculate World Positions of Liquid Surface and Orifice Lip
-        GetWorldVerticalBounds(out float worldYMin, out float worldYMax);
-        float adaptedFill = ComputeAdaptedFillFraction(fillAmount);
-        float ySurface = Mathf.Lerp(worldYMin, worldYMax, adaptedFill);
+        // 1. Calculate World Positions of Active Tilted Liquid Surface Plane and Orifice Lip
+        GetActiveFluidSurfacePlaneWorld(out Vector3 surfacePointWorld, out Vector3 surfaceNormWorld);
 
         if (orificeLipLocalPos == Vector3.zero)
         {
@@ -1562,10 +1705,8 @@ public class Week10FluidCrackingFlowController : MonoBehaviour
             ? glassRenderer.transform.TransformDirection(crackLocalNormal).normalized
             : transform.TransformDirection(crackLocalNormal).normalized;
 
-        float yOrifice = orificeWorldPos.y;
-
-        // Hydrostatic Head Delta h in WORLD space
-        float deltaH = ySurface - yOrifice;
+        // Hydrostatic Head Delta h perpendicular to the active tilted surface plane
+        float deltaH = Vector3.Dot(surfacePointWorld - orificeWorldPos, surfaceNormWorld);
         hydrostaticHeadMeters = Mathf.Max(0f, deltaH);
 
         // Strict Equilibrium Stop Condition: if liquid level drops to or below the orifice lip, STOP!
@@ -2052,7 +2193,7 @@ public class Week10FluidCrackingFlowController : MonoBehaviour
             ySurfaceWorld = worldYMin - 0.05f;
             floatCutY = ySurfaceWorld - rendererPosY;
             SendShaderProperties(0f, 0f, floatCutY);
-            if (surfaceMeniscusCapObj != null) surfaceMeniscusCapObj.SetActive(false);
+            HideSurfaceMeniscusCap();
             return;
         }
         else
@@ -2064,7 +2205,7 @@ public class Week10FluidCrackingFlowController : MonoBehaviour
 
         float totalWobbleX = wobbleX;
         float totalWobbleZ = wobbleZ;
-        if (fluidType == Week10FluidType.HeavyMazeGel)
+        if (fluidType == Week10FluidType.HeavyMazeGel && structureType != Week10StructureType.MazeMultichamber)
         {
             totalWobbleX += gelClingX;
             totalWobbleZ += gelClingZ;
@@ -2075,8 +2216,23 @@ public class Week10FluidCrackingFlowController : MonoBehaviour
         UpdateSurfaceMeniscusCap(ySurfaceWorld, totalWobbleX, totalWobbleZ);
     }
 
+    private void HideSurfaceMeniscusCap()
+    {
+        if (surfaceCapMR != null) surfaceCapMR.enabled = false;
+        if (surfaceMeniscusCapObj != null && surfaceMeniscusCapObj.activeSelf)
+            surfaceMeniscusCapObj.SetActive(false);
+    }
+
     private void UpdateSurfaceMeniscusCap(float ySurfaceWorld, float wx, float wz)
     {
+        // Multichamber maze has 4 isolated vertical chambers separated by internal baffle walls;
+        // procedural cap mesh slicing creates crossing artifacts through baffles. LiquidShaderGraph is two-sided and renders cleanly.
+        if (structureType == Week10StructureType.MazeMultichamber)
+        {
+            HideSurfaceMeniscusCap();
+            return;
+        }
+
         if (fluidRenderer == null) return;
         MeshFilter fmf = fluidRenderer.GetComponent<MeshFilter>();
         if (fmf == null || fmf.sharedMesh == null) return;
@@ -2108,6 +2264,18 @@ public class Week10FluidCrackingFlowController : MonoBehaviour
         {
             surfaceCapMR = surfaceMeniscusCapObj.GetComponent<MeshRenderer>();
             if (surfaceCapMR == null) surfaceCapMR = surfaceMeniscusCapObj.AddComponent<MeshRenderer>();
+        }
+
+        if (surfaceCapMesh == null)
+        {
+            surfaceCapMesh = new Mesh();
+            surfaceCapMesh.name = "DynamicSurfaceMeniscusCap";
+            surfaceCapMesh.hideFlags = HideFlags.DontSave;
+            surfaceCapMesh.MarkDynamic();
+        }
+        if (surfaceCapMF != null && surfaceCapMF.sharedMesh != surfaceCapMesh)
+        {
+            surfaceCapMF.sharedMesh = surfaceCapMesh;
         }
 
         if (surfaceCapMR != null)
@@ -2183,27 +2351,45 @@ public class Week10FluidCrackingFlowController : MonoBehaviour
         }
 
         // Calculate cut plane in world space (aligned with gravity Vector3.up + wobble):
-        Vector3 worldPlaneNormal = (Vector3.up + new Vector3(-wx, 0f, wz)).normalized;
+        Vector3 worldPlaneNormal = (Vector3.up + new Vector3(wx, 0f, -wz)).normalized;
         Vector3 worldPlanePoint = new Vector3(fluidRenderer.transform.position.x, ySurfaceWorld, fluidRenderer.transform.position.z);
 
         // Transform into mesh local space for MeshPlaneSlicer:
         Vector3 localPlaneNormal = fluidRenderer.transform.InverseTransformDirection(worldPlaneNormal).normalized;
         Vector3 localPlanePoint = fluidRenderer.transform.InverseTransformPoint(worldPlanePoint);
 
-        Mesh capMesh = MeshPlaneSlicer.GenerateCapMesh(fmf.sharedMesh, localPlanePoint, localPlaneNormal);
-        if (capMesh != null && capMesh.vertexCount > 2)
+        if (lastCapSourceMesh == fmf.sharedMesh &&
+            (localPlanePoint - lastCapLocalPoint).sqrMagnitude < 1e-10f &&
+            (localPlaneNormal - lastCapLocalNormal).sqrMagnitude < 1e-10f)
         {
-            surfaceCapMF.sharedMesh = capMesh;
-            surfaceCapMR.enabled = true;
+            if (lastCapValid)
+            {
+                if (surfaceCapMR != null) surfaceCapMR.enabled = true;
+                if (surfaceMeniscusCapObj != null && !surfaceMeniscusCapObj.activeSelf)
+                    surfaceMeniscusCapObj.SetActive(true);
+            }
+            else
+            {
+                HideSurfaceMeniscusCap();
+            }
+            return;
+        }
+
+        Mesh capMesh = MeshPlaneSlicer.GenerateCapMesh(fmf.sharedMesh, localPlanePoint, localPlaneNormal, surfaceCapMesh);
+        lastCapSourceMesh = fmf.sharedMesh;
+        lastCapLocalPoint = localPlanePoint;
+        lastCapLocalNormal = localPlaneNormal;
+        lastCapValid = (capMesh != null && capMesh.vertexCount > 2);
+
+        if (lastCapValid)
+        {
+            if (surfaceCapMR != null) surfaceCapMR.enabled = true;
             if (surfaceMeniscusCapObj != null && !surfaceMeniscusCapObj.activeSelf)
                 surfaceMeniscusCapObj.SetActive(true);
         }
         else
         {
-            if (surfaceCapMR != null) surfaceCapMR.enabled = false;
-            if (surfaceCapMF != null) surfaceCapMF.sharedMesh = null;
-            if (surfaceMeniscusCapObj != null && surfaceMeniscusCapObj.activeSelf)
-                surfaceMeniscusCapObj.SetActive(false);
+            HideSurfaceMeniscusCap();
         }
     }
 

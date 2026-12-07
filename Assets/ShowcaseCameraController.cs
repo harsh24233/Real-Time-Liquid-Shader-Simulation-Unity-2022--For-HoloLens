@@ -130,6 +130,7 @@ public class ShowcaseCameraController : MonoBehaviour
     private bool isLookingWithMouse = false;
     private bool showHUD = true;
     [SerializeField] private bool showGizmos = false;
+    [SerializeField] private bool impactClickMode = false;
 
     // Dragging and Rotation state
     [Header("Gizmo Tool Mode")]
@@ -255,12 +256,21 @@ public class ShowcaseCameraController : MonoBehaviour
         RefreshAllVessels();
     }
 
+    private static T[] FindAllSceneObjects<T>() where T : Object
+    {
+#if UNITY_2022_2_OR_NEWER
+        return FindObjectsByType<T>(FindObjectsSortMode.None);
+#else
+        return FindObjectsOfType<T>();
+#endif
+    }
+
     public void RefreshAllVessels()
     {
         allVessels.Clear();
 
         // 0. Find Week 10 Enclosed Cracking & Outflow structures
-        var week10List = FindObjectsOfType<Week10FluidCrackingFlowController>();
+        var week10List = FindAllSceneObjects<Week10FluidCrackingFlowController>();
         System.Array.Sort(week10List, (a, b) => a.transform.position.x.CompareTo(b.transform.position.x));
         foreach (var v in week10List)
         {
@@ -268,7 +278,7 @@ public class ShowcaseCameraController : MonoBehaviour
         }
 
         // 0b. Find Universal Adaptive Fluid structures
-        var universalList = FindObjectsOfType<UniversalAdaptiveFluidController>();
+        var universalList = FindAllSceneObjects<UniversalAdaptiveFluidController>();
         System.Array.Sort(universalList, (a, b) => a.transform.position.x.CompareTo(b.transform.position.x));
         foreach (var v in universalList)
         {
@@ -276,7 +286,7 @@ public class ShowcaseCameraController : MonoBehaviour
         }
 
         // 1. Find Week 9 realistic dynamics structures
-        var week9List = FindObjectsOfType<Week9FluidDynamicsController>();
+        var week9List = FindAllSceneObjects<Week9FluidDynamicsController>();
         System.Array.Sort(week9List, (a, b) => a.transform.position.x.CompareTo(b.transform.position.x));
         foreach (var v in week9List)
         {
@@ -284,7 +294,7 @@ public class ShowcaseCameraController : MonoBehaviour
         }
 
         // 2. Find Week 8 arbitrary geometry vessels
-        var week2List = FindObjectsOfType<ArbitraryViscousFluidFriction>();
+        var week2List = FindAllSceneObjects<ArbitraryViscousFluidFriction>();
         System.Array.Sort(week2List, (a, b) => a.transform.position.x.CompareTo(b.transform.position.x));
         foreach (var v in week2List)
         {
@@ -292,7 +302,7 @@ public class ShowcaseCameraController : MonoBehaviour
         }
 
         // 3. Find Week 7 baseline containers
-        var week1List = FindObjectsOfType<ViscousLiquidWobble>();
+        var week1List = FindAllSceneObjects<ViscousLiquidWobble>();
         System.Array.Sort(week1List, (a, b) => a.transform.position.x.CompareTo(b.transform.position.x));
         foreach (var v in week1List)
         {
@@ -300,7 +310,7 @@ public class ShowcaseCameraController : MonoBehaviour
         }
 
         // 4. Find LiquidWobble original bottles
-        var origList = FindObjectsOfType<LiquidWobble>();
+        var origList = FindAllSceneObjects<LiquidWobble>();
         foreach (var v in origList)
         {
             if (v != null) RegisterVessel(v.name, v.transform, null, null, v, null, null, null);
@@ -619,12 +629,28 @@ public class ShowcaseCameraController : MonoBehaviour
         Ray ray = targetCamera.ScreenPointToRay(mouseScreenPos);
 
         bool isShiftHeld = kb != null && (kb.leftShiftKey.isPressed || kb.rightShiftKey.isPressed);
+        bool isCtrlHeld = kb != null && (kb.leftCtrlKey.isPressed || kb.rightCtrlKey.isPressed);
+        bool isAltHeld = kb != null && (kb.leftAltKey.isPressed || kb.rightAltKey.isPressed);
         bool isMiddlePressed = mouse.middleButton.wasPressedThisFrame;
         bool isMiddleHeld = mouse.middleButton.isPressed;
+
+        // 0. Hover + [F] instant raycast impact crack on any Week 10 or Universal glass vessel
+        if (kb != null && kb.fKey.wasPressedThisFrame && !insideHUD)
+        {
+            TryCrackVesselAtRay(ray);
+        }
 
         // 1. Mouse Button Down (Left Click or Middle Click)
         if ((mouse.leftButton.wasPressedThisFrame || isMiddlePressed) && !insideHUD)
         {
+            if (impactClickMode && mouse.leftButton.wasPressedThisFrame && !isShiftHeld && !isCtrlHeld && !isAltHeld)
+            {
+                if (TryCrackVesselAtRay(ray))
+                {
+                    return;
+                }
+            }
+
             VesselEntry sel = GetSelectedVessel();
 
             // A. Check Gizmo handles if already selected and not using free-rotation modifiers
@@ -650,20 +676,31 @@ public class ShowcaseCameraController : MonoBehaviour
                 }
             }
 
-            // B. Raycast to select & drag/rotate bottle
-            if (Physics.Raycast(ray, out RaycastHit hit, 100f))
+            // B. Raycast to select & drag/rotate bottle (prefers exact glass triangle hit so empty corners don't swallow clicks)
+            if (TryRaycastAllGlassVessels(ray, out VesselEntry hitVessel, out _, out _))
             {
-                VesselEntry hitVessel = FindVesselFromTransform(hit.collider.transform);
-                if (hitVessel != null)
+                activeVesselIndex = allVessels.IndexOf(hitVessel);
+                isDraggingVessel = true;
+
+                dragPlaneDistance = Vector3.Dot(targetCamera.transform.forward, hitVessel.Transform.position - targetCamera.transform.position);
+                float denom = Vector3.Dot(ray.direction, targetCamera.transform.forward);
+                Vector3 planePoint = ray.origin + ray.direction * (dragPlaneDistance / Mathf.Max(0.001f, denom));
+                dragOffset = hitVessel.Transform.position - planePoint;
+                return;
+            }
+            else if (Physics.Raycast(ray, out RaycastHit hit, 100f))
+            {
+                VesselEntry physVessel = FindVesselFromTransform(hit.collider.transform);
+                if (physVessel != null)
                 {
-                    activeVesselIndex = allVessels.IndexOf(hitVessel);
+                    activeVesselIndex = allVessels.IndexOf(physVessel);
                     isDraggingVessel = true;
 
                     // Compute distance from camera along forward axis
-                    dragPlaneDistance = Vector3.Dot(targetCamera.transform.forward, hitVessel.Transform.position - targetCamera.transform.position);
+                    dragPlaneDistance = Vector3.Dot(targetCamera.transform.forward, physVessel.Transform.position - targetCamera.transform.position);
                     float denom = Vector3.Dot(ray.direction, targetCamera.transform.forward);
                     Vector3 planePoint = ray.origin + ray.direction * (dragPlaneDistance / Mathf.Max(0.001f, denom));
-                    dragOffset = hitVessel.Transform.position - planePoint;
+                    dragOffset = physVessel.Transform.position - planePoint;
                     return;
                 }
             }
@@ -684,13 +721,13 @@ public class ShowcaseCameraController : MonoBehaviour
             {
                 Vector2 mouseDelta = mouse.delta.ReadValue();
 
-                bool isCtrlHeld = kb != null && (kb.leftCtrlKey.isPressed || kb.rightCtrlKey.isPressed);
-                bool isAltHeld = kb != null && (kb.leftAltKey.isPressed || kb.rightAltKey.isPressed);
+                bool dragCtrlHeld = kb != null && (kb.leftCtrlKey.isPressed || kb.rightCtrlKey.isPressed);
+                bool dragAltHeld = kb != null && (kb.leftAltKey.isPressed || kb.rightAltKey.isPressed);
 
                 // A. Direct Free 3D Rotation via Shift/Ctrl/Alt + Left Drag OR Middle-Click Drag OR Rotate Tool Mode Drag!
                 if ((isShiftHeld && mouse.leftButton.isPressed) ||
-                    (isCtrlHeld && mouse.leftButton.isPressed) ||
-                    (isAltHeld && mouse.leftButton.isPressed) ||
+                    (dragCtrlHeld && mouse.leftButton.isPressed) ||
+                    (dragAltHeld && mouse.leftButton.isPressed) ||
                     isMiddleHeld ||
                     (gizmoMode == GizmoToolMode.Rotate && isDraggingVessel))
                 {
@@ -766,6 +803,134 @@ public class ShowcaseCameraController : MonoBehaviour
             activeRotateAxis = RotateAxis.None;
         }
 #endif
+    }
+
+    private bool TryCrackVesselAtRay(Ray ray)
+    {
+        if (!TryRaycastAllGlassVessels(ray, out VesselEntry hitVessel, out Vector3 hitPt, out Vector3 hitNorm))
+            return false;
+
+        if (hitVessel == null) return false;
+        int idx = allVessels.IndexOf(hitVessel);
+        if (idx >= 0) activeVesselIndex = idx;
+
+        if (hitVessel.Week10Sim != null)
+        {
+            hitVessel.Week10Sim.TriggerCrackAtImpact(hitPt, hitNorm);
+            return true;
+        }
+        if (hitVessel.UniversalSim != null)
+        {
+            hitVessel.UniversalSim.TriggerCrackAtImpact(hitPt, hitNorm);
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Exact Moller-Trumbore ray-triangle intersection against every readable glass mesh
+    /// on Week 10 and Universal Adaptive vessels in the scene.
+    /// </summary>
+    public bool TryRaycastAllGlassVessels(Ray worldRay, out VesselEntry hitVessel, out Vector3 worldHitPoint, out Vector3 worldHitNormal)
+    {
+        hitVessel = null;
+        worldHitPoint = Vector3.zero;
+        worldHitNormal = Vector3.up;
+        float closestDist = float.MaxValue;
+
+        if (allVessels == null || allVessels.Count == 0) RefreshAllVessels();
+
+        for (int vIdx = 0; vIdx < allVessels.Count; vIdx++)
+        {
+            VesselEntry vessel = allVessels[vIdx];
+            if (vessel == null || vessel.Transform == null) continue;
+            if (vessel.Week10Sim == null && vessel.UniversalSim == null) continue;
+
+            Renderer glassRend = null;
+            if (vessel.Week10Sim != null)
+                glassRend = vessel.Week10Sim.GlassRenderer;
+            else if (vessel.UniversalSim != null)
+                glassRend = vessel.UniversalSim.ContainerRenderer;
+
+            if (glassRend == null)
+            {
+                Transform gc = vessel.Transform.Find("Glass");
+                glassRend = gc != null ? gc.GetComponentInChildren<Renderer>() : vessel.Transform.GetComponent<Renderer>();
+            }
+            if (glassRend == null || !glassRend.enabled) continue;
+
+            MeshFilter mf = glassRend.GetComponent<MeshFilter>();
+            Mesh mesh = mf != null ? mf.sharedMesh : null;
+            if (mesh == null || !mesh.isReadable) continue;
+
+            Transform glassT = glassRend.transform;
+            Vector3 localOrig = glassT.InverseTransformPoint(worldRay.origin);
+            Vector3 localDir = glassT.InverseTransformDirection(worldRay.direction);
+            Ray localRay = new Ray(localOrig, localDir);
+
+            if (!mesh.bounds.IntersectRay(localRay)) continue;
+
+            Vector3[] verts = mesh.vertices;
+            Vector3[] norms = mesh.normals;
+            int[] tris = mesh.triangles;
+            if (verts == null || tris == null) continue;
+
+            for (int i = 0; i < tris.Length; i += 3)
+            {
+                int i0 = tris[i];
+                int i1 = tris[i + 1];
+                int i2 = tris[i + 2];
+
+                Vector3 v0 = verts[i0];
+                Vector3 v1 = verts[i1];
+                Vector3 v2 = verts[i2];
+
+                Vector3 e1 = v1 - v0;
+                Vector3 e2 = v2 - v0;
+                Vector3 h = Vector3.Cross(localDir, e2);
+                float a = Vector3.Dot(e1, h);
+                if (Mathf.Abs(a) < 1e-7f) continue;
+
+                float invDet = 1f / a;
+                Vector3 s = localOrig - v0;
+                float u = invDet * Vector3.Dot(s, h);
+                if (u < 0f || u > 1f) continue;
+
+                Vector3 q = Vector3.Cross(s, e1);
+                float vCoord = invDet * Vector3.Dot(localDir, q);
+                if (vCoord < 0f || u + vCoord > 1f) continue;
+
+                float t = invDet * Vector3.Dot(e2, q);
+                if (t <= 0.001f) continue;
+
+                Vector3 hitWorld = glassT.TransformPoint(localOrig + localDir * t);
+                float dist = Vector3.Distance(worldRay.origin, hitWorld);
+                if (dist < closestDist)
+                {
+                    Vector3 nLocal = Vector3.Cross(e1, e2);
+                    if (nLocal.sqrMagnitude < 1e-12f) continue;
+                    nLocal.Normalize();
+
+                    if (norms != null && norms.Length > i0 && norms.Length > i1 && norms.Length > i2)
+                    {
+                        Vector3 avgN = norms[i0] + norms[i1] + norms[i2];
+                        if (avgN.sqrMagnitude > 1e-6f && Vector3.Dot(nLocal, avgN) < 0f)
+                            nLocal = -nLocal;
+                    }
+
+                    Vector3 nWorld = glassT.TransformDirection(nLocal).normalized;
+                    if (Vector3.Dot(nWorld, -worldRay.direction) < 0f)
+                        nWorld = -nWorld;
+
+                    closestDist = dist;
+                    hitVessel = vessel;
+                    worldHitPoint = hitWorld;
+                    worldHitNormal = nWorld;
+                }
+            }
+        }
+
+        return hitVessel != null;
     }
 
     private GizmoAxis CheckGizmoAxisClick(Vector2 guiMousePos, Vector3 vesselWorldPos)
@@ -1048,6 +1213,8 @@ public class ShowcaseCameraController : MonoBehaviour
 
         GUI.backgroundColor = showGizmos ? new Color(0.9f, 0.7f, 0.2f) : Color.white;
         if (GUILayout.Button(showGizmos ? "Gizmos: ON [G]" : "Gizmos: OFF [G]", topBtnStyle, GUILayout.Width(145 * uiScale), GUILayout.Height(topBtnH))) showGizmos = !showGizmos;
+        GUI.backgroundColor = impactClickMode ? new Color(1.0f, 0.38f, 0.25f) : Color.white;
+        if (GUILayout.Button(impactClickMode ? "Impact Click [F]: ON" : "Impact Click [F]", topBtnStyle, GUILayout.Width(165 * uiScale), GUILayout.Height(topBtnH))) impactClickMode = !impactClickMode;
         GUI.backgroundColor = Color.white;
 
         GUILayout.FlexibleSpace();
@@ -1591,13 +1758,13 @@ public class ShowcaseCameraController : MonoBehaviour
 
     public void RestartAllWeek10Vessels()
     {
-        var w10List = FindObjectsOfType<Week10FluidCrackingFlowController>();
+        var w10List = FindAllSceneObjects<Week10FluidCrackingFlowController>();
         foreach (var w in w10List)
         {
             if (w != null) w.ResetVessel();
         }
 
-        var uList = FindObjectsOfType<UniversalAdaptiveFluidController>();
+        var uList = FindAllSceneObjects<UniversalAdaptiveFluidController>();
         foreach (var u in uList)
         {
             if (u != null) u.ResetVessel();
