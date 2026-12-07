@@ -1,5 +1,7 @@
 using System.Collections.Generic;
 using UnityEngine;
+using UnityEngine.XR;
+using Unity.XR.CoreUtils;
 #if ENABLE_INPUT_SYSTEM
 using UnityEngine.InputSystem;
 #endif
@@ -131,6 +133,20 @@ public class ShowcaseCameraController : MonoBehaviour
     private bool showHUD = true;
     [SerializeField] private bool showGizmos = false;
 
+    [Header("HoloLens / XR Compatibility")]
+    [Tooltip("When false, hides the 2D screen-space OnGUI overlay even outside XR. In XR/HoloLens mode it is always hidden in favor of the in-world UI.")]
+    [SerializeField] private bool showLegacyScreenOverlay = true;
+    [Tooltip("When true and an XROrigin / XR device is active, avoids fighting TrackedPoseDriver camera tracking.")]
+    [SerializeField] private bool respectXRCameraTracking = true;
+
+    private XROrigin xrOrigin;
+    private bool hasPendingRigMove = false;
+    private Vector3 targetRigPosition;
+
+    public int VesselCount => allVessels.Count;
+    public int ActiveVesselIndex => activeVesselIndex;
+    public CameraViewMode CurrentViewMode => currentMode;
+
     // Dragging and Rotation state
     [Header("Gizmo Tool Mode")]
     [SerializeField] private GizmoToolMode gizmoMode = GizmoToolMode.Move;
@@ -237,12 +253,13 @@ public class ShowcaseCameraController : MonoBehaviour
     private void Awake()
     {
         Instance = this;
+        xrOrigin = FindObjectOfType<XROrigin>();
         if (targetCamera == null) targetCamera = Camera.main;
         if (targetCamera == null) targetCamera = GetComponent<Camera>();
 
         RefreshAllVessels();
         activeVesselIndex = allVessels.Count > 0 ? 0 : -1;
-        SetViewMode(CameraViewMode.Week10_EnclosedCrackingLine);
+        SetViewMode(CameraViewMode.Week10_EnclosedCrackingLine, false);
     }
 
     private void OnDestroy()
@@ -363,6 +380,24 @@ public class ShowcaseCameraController : MonoBehaviour
         return null;
     }
 
+    public void SelectVessel(int index)
+    {
+        if (allVessels.Count == 0) RefreshAllVessels();
+        if (allVessels.Count == 0) return;
+        activeVesselIndex = Mathf.Clamp(index, 0, allVessels.Count - 1);
+    }
+
+    public void SelectVessel(Transform vesselTransform)
+    {
+        if (vesselTransform == null) return;
+        if (allVessels.Count == 0) RefreshAllVessels();
+        VesselEntry found = FindVesselFromTransform(vesselTransform);
+        if (found != null)
+        {
+            activeVesselIndex = allVessels.IndexOf(found);
+        }
+    }
+
     private VesselEntry FindVesselFromTransform(Transform hitTrans)
     {
         if (hitTrans == null) return null;
@@ -377,8 +412,23 @@ public class ShowcaseCameraController : MonoBehaviour
         return null;
     }
 
+    private bool IsXRModeActive()
+    {
+        if (!respectXRCameraTracking) return false;
+        if (xrOrigin == null) xrOrigin = FindObjectOfType<XROrigin>();
+        return xrOrigin != null || XRSettings.isDeviceActive;
+    }
+
     private void Update()
     {
+        if (IsXRModeActive())
+        {
+            // In HoloLens 2 / MRTK3 mode, XROrigin + TrackedPoseDriver + MRTKInputSimulator own camera & hand controls.
+            // Only move the XR Rig smoothly when a view preset button was explicitly triggered.
+            UpdateXRRigTransition();
+            return;
+        }
+
         HandleCameraAndGlobalInput();
         HandleVesselAuthorityInput();
         HandleMouseBottleInteraction();
@@ -814,6 +864,11 @@ public class ShowcaseCameraController : MonoBehaviour
 
     public void SetViewMode(CameraViewMode mode)
     {
+        SetViewMode(mode, true);
+    }
+
+    public void SetViewMode(CameraViewMode mode, bool moveXRRig)
+    {
         currentMode = mode;
         switch (mode)
         {
@@ -841,12 +896,24 @@ public class ShowcaseCameraController : MonoBehaviour
                 UpdateIndividualFocus();
                 break;
             case CameraViewMode.FreeFly:
-                targetPos = targetCamera.transform.position;
-                targetRot = targetCamera.transform.rotation;
-                Vector3 e = targetCamera.transform.eulerAngles;
-                currentPitch = e.x > 180f ? e.x - 360f : e.x;
-                currentYaw = e.y;
+                if (targetCamera != null)
+                {
+                    targetPos = targetCamera.transform.position;
+                    targetRot = targetCamera.transform.rotation;
+                    Vector3 e = targetCamera.transform.eulerAngles;
+                    currentPitch = e.x > 180f ? e.x - 360f : e.x;
+                    currentYaw = e.y;
+                }
                 break;
+        }
+
+        if (moveXRRig && IsXRModeActive() && xrOrigin != null && mode != CameraViewMode.FreeFly)
+        {
+            Vector3 cameraOffsetWorld = xrOrigin.Camera != null
+                ? xrOrigin.Camera.transform.position - xrOrigin.transform.position
+                : Vector3.up * xrOrigin.CameraYOffset;
+            targetRigPosition = targetPos - cameraOffsetWorld;
+            hasPendingRigMove = true;
         }
     }
 
@@ -858,7 +925,10 @@ public class ShowcaseCameraController : MonoBehaviour
         if (activeVesselIndex < 0) activeVesselIndex = 0;
         else activeVesselIndex = (activeVesselIndex + direction + allVessels.Count) % allVessels.Count;
 
-        SetViewMode(CameraViewMode.IndividualVesselFocus);
+        if (!IsXRModeActive())
+        {
+            SetViewMode(CameraViewMode.IndividualVesselFocus);
+        }
     }
 
     private void UpdateIndividualFocus()
@@ -877,6 +947,17 @@ public class ShowcaseCameraController : MonoBehaviour
             Vector3 vPos = v.Transform.position;
             targetPos = vPos + new Vector3(0f, 0.35f, -2.55f);
             targetRot = Quaternion.Euler(6.5f, 0f, 0f);
+        }
+    }
+
+    private void UpdateXRRigTransition()
+    {
+        if (!hasPendingRigMove || xrOrigin == null) return;
+        xrOrigin.transform.position = Vector3.Lerp(xrOrigin.transform.position, targetRigPosition, Time.deltaTime * transitionSpeed);
+        if (Vector3.Distance(xrOrigin.transform.position, targetRigPosition) < 0.01f)
+        {
+            xrOrigin.transform.position = targetRigPosition;
+            hasPendingRigMove = false;
         }
     }
 
@@ -1019,6 +1100,7 @@ public class ShowcaseCameraController : MonoBehaviour
     private void OnGUI()
     {
         if (!Application.isPlaying) return;
+        if (!showLegacyScreenOverlay || IsXRModeActive() || HoloLensWorldUIController.Instance != null) return;
 
         float uiScale = Mathf.Clamp(Screen.height / 1080f, 1.15f, 2.2f);
         EnsureScaledGUIStyles(uiScale);

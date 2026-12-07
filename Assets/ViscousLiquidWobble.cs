@@ -378,7 +378,7 @@ public class ViscousLiquidWobble : MonoBehaviour
         if (containerTransform == null) return;
 
         // If ShowcaseCameraController is present, it centrally manages player camera movement and bottle authority.
-        if (Camera.main != null && Camera.main.GetComponent<ShowcaseCameraController>() != null)
+        if (ShowcaseCameraController.Instance != null || (Camera.main != null && Camera.main.GetComponent<ShowcaseCameraController>() != null))
         {
             return;
         }
